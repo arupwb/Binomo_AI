@@ -1,0 +1,348 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width,initial-scale=1"/>
+<title>Binomo Real Signals (TwelveData + Binance)</title>
+<style>
+  :root{--bg:#05060a;--fg:#e6eef6;--muted:#9aa3b2;--card:#0b1220;--up:#28d49b;--down:#ff6b6b}
+  *{box-sizing:border-box} body{background:var(--bg);color:var(--fg);font-family:system-ui,Arial,sans-serif;margin:0;padding:16px}
+  .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  select,input,button{background:#0e1626;color:var(--fg);border:none;border-radius:10px;padding:10px 12px}
+  button{cursor:pointer}
+  .card{background:var(--card);border-radius:12px;padding:12px;margin-top:12px}
+  .status{color:var(--muted);font-size:13px}
+  .big{font-size:20px;font-weight:700}
+  .sig.up{color:var(--up)} .sig.down{color:var(--down)} .sig.wait{color:var(--muted)}
+  .controls{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  @media(max-width:560px){ .controls{grid-template-columns:1fr} }
+  footer{margin-top:12px;color:var(--muted);font-size:12px}
+  .note{font-size:13px;color:var(--muted);margin-top:8px}
+</style>
+</head>
+<body>
+  <h2>Binomo Real Signals</h2>
+
+  <div class="card">
+    <div class="row">
+      <label style="min-width:72px">Pair</label>
+      <select id="pairSelect"></select>
+    </div>
+
+    <div class="row" style="margin-top:8px">
+      <label style="min-width:72px">TwelveData Key</label>
+      <input id="tdKey" placeholder="TwelveData API key" style="flex:1" />
+    </div>
+
+    <div class="controls" style="margin-top:10px">
+      <div class="row"><label>Forex Poll</label><select id="pollMs"><option value="15000">15s</option><option value="10000">10s</option><option value="20000">20s</option><option value="30000">30s</option></select></div>
+      <div class="row"><label>Window</label><select id="accWindow"><option value="30">30</option><option value="50" selected>50</option><option value="100">100</option></select></div>
+      <div class="row"><label>Confirm</label><select id="confirmN"><option value="2">2</option><option value="3" selected>3</option><option value="4">4</option></select></div>
+      <div class="row" style="justify-content:flex-end"><button id="btnStart">Start</button>&nbsp;<button id="btnStop" disabled>Stop</button></div>
+    </div>
+
+    <div style="margin-top:10px" class="row">
+      <button id="btnCSV">Download 12m CSV</button>
+      <div id="feed" class="status" style="margin-left:8px">Feed: idle</div>
+    </div>
+
+    <div style="margin-top:12px" class="card">
+      <div class="row" style="justify-content:space-between">
+        <div><div class="big">Signal: <span id="sig" class="sig wait">WAIT</span></div><div id="detail" class="status">EMA9/21 + RSI14 voting</div></div>
+        <div><div class="big">Consistency: <span id="cons">-</span></div><div class="status">rolling match %</div></div>
+      </div>
+      <div class="note">Usage: paste your TwelveData key once, select a Forex pair (needs key) or a Crypto pair (no key), then Start. CSV uses simulated future minutes (for planning).</div>
+    </div>
+  </div>
+
+  <footer>Warning: API key in browser is insecure. For production move key to server.</footer>
+
+<script>
+/* -----------------------
+   Configuration & Pairs
+   ----------------------- */
+const USER_TWELVEDATA_KEY = "3bdbfb884e3a4d0889fc7282805bf772"; // your key (pre-filled)
+const PAIRS = [
+ "EUR/USD","GBP/USD","USD/JPY","USD/CHF","AUD/USD","NZD/USD","USD/CAD",
+ "EUR/GBP","EUR/JPY","EUR/AUD","EUR/CAD","EUR/CHF","EUR/NZD",
+ "GBP/JPY","GBP/AUD","GBP/CAD","GBP/CHF","GBP/NZD",
+ "AUD/JPY","AUD/CHF","AUD/NZD","CAD/JPY","CHF/JPY","NZD/JPY","NZD/CHF","AUD/CAD",
+ "BTC/USDT","ETH/USDT","SOL/USDT","TON/USDT"
+];
+const BINANCE = {"BTC/USDT":"btcusdt","ETH/USDT":"ethusdt","SOL/USDT":"solusdt","TON/USDT":"tonusdt"};
+
+/* UI refs */
+const ui = {
+  pair: document.getElementById('pairSelect'),
+  tdKey: document.getElementById('tdKey'),
+  pollMs: document.getElementById('pollMs'),
+  accWindow: document.getElementById('accWindow'),
+  confirmN: document.getElementById('confirmN'),
+  start: document.getElementById('btnStart'),
+  stop: document.getElementById('btnStop'),
+  feed: document.getElementById('feed'),
+  sig: document.getElementById('sig'),
+  cons: document.getElementById('cons'),
+  csv: document.getElementById('btnCSV'),
+  detail: document.getElementById('detail')
+};
+
+/* populate pairs and pre-fill key */
+PAIRS.forEach(p=>{ const o=document.createElement('option'); o.value=p; o.textContent=p; ui.pair.appendChild(o); });
+ui.tdKey.value = USER_TWELVEDATA_KEY;
+
+/* -----------------------
+   Indicator Engine
+   ----------------------- */
+class Engine {
+  constructor(accWindow=50, confirmN=3){
+    this.accWindow = accWindow;
+    this.confirmN = confirmN;
+    this.values = [];       // price history (close)
+    this.lastLive = "WAIT";
+    this.lastStable = null;
+    this.buffer = [];
+    this.matchHistory = [];
+  }
+
+  push(price){
+    if(!isFinite(price)||price<=0) return;
+    this.values.push(price);
+    if(this.values.length > 200) this.values.shift();
+    this.compute();
+  }
+
+  // simple EMA (uses iterative smoothing over provided array)
+  ema(arr, len){
+    if(arr.length < len) return null;
+    const k = 2/(len+1);
+    // seed as average of first len of tail
+    let e = arr.slice(-len).reduce((a,b)=>a+b,0)/len;
+    const start = arr.length - len + 1;
+    for(let i=start;i<arr.length;i++){
+      e = arr[i]*k + e*(1-k);
+    }
+    return e;
+  }
+
+  // RSI 14 simple calculation
+  rsi(arr, period=14){
+    if(arr.length < period+1) return null;
+    // compute changes
+    let gains=0, losses=0;
+    for(let i=arr.length-period; i<arr.length; i++){
+      const change = arr[i]-arr[i-1];
+      if(change>0) gains += change;
+      else losses += Math.abs(change);
+    }
+    const avgGain = gains/period;
+    const avgLoss = losses/period;
+    if(avgLoss===0) return 100;
+    const rs = avgGain/avgLoss;
+    return 100 - (100/(1+rs));
+  }
+
+  compute(){
+    if(this.values.length < 21){ this.lastLive = "WAIT"; return; }
+    const fast = this.ema(this.values, 9);
+    const slow = this.ema(this.values, 21);
+    const rsi = this.rsi(this.values, 14);
+
+    if(fast == null || slow == null){ this.lastLive = "WAIT"; return; }
+    // EMA decision
+    const emaDecision = fast > slow ? "BUY" : "SELL";
+    // RSI decision: <30 -> BUY, >70 -> SELL, else NEUTRAL
+    let rsiDecision = null;
+    if(rsi !== null){
+      if(rsi < 30) rsiDecision = "BUY";
+      else if(rsi > 70) rsiDecision = "SELL";
+      else rsiDecision = "NEUTRAL";
+    }
+
+    // majority voting between EMA and RSI (if RSI neutral, EMA wins)
+    let votes = [emaDecision];
+    if(rsiDecision && rsiDecision!=="NEUTRAL") votes.push(rsiDecision);
+    const buyVotes = votes.filter(v=>v==="BUY").length;
+    const sellVotes = votes.filter(v=>v==="SELL").length;
+    const decision = buyVotes > sellVotes ? "BUY" : (sellVotes > buyVotes ? "SELL" : emaDecision);
+
+    this.lastLive = decision;
+
+    // confirmation buffer logic: need N consecutive same to set stable
+    this.buffer.push(this.lastLive);
+    if(this.buffer.length > this.confirmN) this.buffer.shift();
+    if(this.buffer.length === this.confirmN){
+      const allSame = this.buffer.every(v=>v===this.buffer[0]);
+      if(allSame) this.lastStable = this.buffer[0];
+    }
+    if(!this.lastStable) this.lastStable = this.lastLive;
+
+    // accuracy/consistency tracking
+    const match = (this.lastLive === this.lastStable) ? 1 : 0;
+    this.matchHistory.push(match);
+    if(this.matchHistory.length > this.accWindow) this.matchHistory.shift();
+  }
+
+  getStable(){ return this.lastStable || this.lastLive; }
+  getConsistency(){ 
+    if(this.matchHistory.length === 0) return "-";
+    return Math.round(this.matchHistory.reduce((a,b)=>a+b,0)/this.matchHistory.length*100) + "%";
+  }
+
+  // produce simulated future rows for CSV (lightweight)
+  futureRows(steps=12){
+    const temp = new Engine(this.accWindow, this.confirmN);
+    temp.values = [...this.values];
+    temp.lastLive = this.lastLive; temp.lastStable = this.lastStable;
+    temp.matchHistory = [...this.matchHistory];
+    const out = [];
+    for(let i=1;i<=steps;i++){
+      const last = temp.values.at(-1) ?? 100;
+      const next = last * (0.98 + Math.random()*0.04); // slight randomness
+      temp.push(next);
+      out.push({ time: new Date(Date.now()+i*60000).toLocaleTimeString(), signal: temp.getStable(), acc: temp.getConsistency() });
+    }
+    return out;
+  }
+}
+
+/* -----------------------
+   App State
+   ----------------------- */
+let engine = new Engine(Number(ui.accWindow.value), Number(ui.confirmN.value));
+let timer = null;
+let ws = null;
+let activePair = ui.pair.value;
+
+/* helpers */
+const isCrypto = p => BINANCE[p] !== undefined;
+function setFeed(msg){ ui.feed.textContent = "Feed: " + msg; }
+function render(){
+  const s = engine.getStable();
+  ui.sig.textContent = s;
+  ui.sig.className = "sig " + (s==="BUY"?"up":s==="SELL"?"down":"wait");
+  ui.cons.textContent = engine.getConsistency();
+  ui.detail.textContent = `EMA9/21 • RSI14 • confirm ${ui.confirmN.value} • window ${ui.accWindow.value}`;
+}
+
+/* -----------------------
+   Data fetchers
+   ----------------------- */
+async function fetchForexSeries(pair, key, points=100){
+  if(!key) { setFeed("TwelveData key required for Forex"); return null; }
+  try{
+    // request 1min time series (we use close prices)
+    const url = `https://api.twelvedata.com/time_series?symbol=${encodeURIComponent(pair)}&interval=1min&outputsize=${points}&format=JSON&apikey=${encodeURIComponent(key)}`;
+    const r = await fetch(url);
+    const j = await r.json();
+    if(j.status === "error"){ setFeed("TwelveData: "+(j.message||"error")); return null; }
+    if(!j.values || !Array.isArray(j.values)) return null;
+    // values returned newest first; we want oldest->newest
+    const arr = j.values.slice().reverse().map(v=>parseFloat(v.close)).filter(isFinite);
+    return arr;
+  }catch(e){ setFeed("TwelveData fetch error"); return null; }
+}
+async function fetchForexPrice(pair, key){
+  if(!key) { setFeed("TwelveData key required for Forex"); return null; }
+  try{
+    const url = `https://api.twelvedata.com/price?symbol=${encodeURIComponent(pair)}&apikey=${encodeURIComponent(key)}`;
+    const r = await fetch(url);
+    const j = await r.json();
+    if(j.status === "error"){ setFeed("TwelveData: "+(j.message||"error")); return null; }
+    const p = parseFloat(j.price);
+    return isFinite(p) ? p : null;
+  }catch(e){ setFeed("Price fetch failed"); return null; }
+}
+
+/* -----------------------
+   Binance WS for Crypto
+   ----------------------- */
+function startWS(symbol){
+  stopWS();
+  const s = BINANCE[symbol];
+  if(!s){ setFeed("Unsupported crypto"); return; }
+  try{
+    ws = new WebSocket(`wss://stream.binance.com:9443/ws/${s}@trade`);
+    ws.onopen = ()=> setFeed(`Binance WS connected (${s})`);
+    let lastTs = 0;
+    ws.onmessage = ev => {
+      const now = Date.now();
+      if(now - lastTs < 500) return; // throttle ~2 updates/sec
+      lastTs = now;
+      try{
+        const m = JSON.parse(ev.data);
+        const price = parseFloat(m.p || m.price);
+        if(isFinite(price)){ engine.push(price); render(); }
+      }catch{}
+    };
+    ws.onclose = ()=> setFeed("WS closed");
+    ws.onerror = ()=> setFeed("WS error");
+  }catch(err){ setFeed("WS init failed"); }
+}
+function stopWS(){ if(ws){ try{ws.close(); }catch{} ws=null; } }
+
+/* -----------------------
+   Start / Stop Control
+   ----------------------- */
+async function startFeed(){
+  stopFeed();
+  activePair = ui.pair.value;
+  engine = new Engine(Number(ui.accWindow.value), Number(ui.confirmN.value));
+  render();
+
+  if(isCrypto(activePair)){
+    setFeed("Starting Binance WS...");
+    startWS(activePair);
+  } else {
+    const key = ui.tdKey.value.trim();
+    const poll = Number(ui.pollMs.value);
+    if(!key){ setFeed("Enter TwelveData key"); return; }
+    setFeed("Seeding historical data...");
+    const series = await fetchForexSeries(activePair, key, 150);
+    if(series && series.length){
+      // seed engine with series
+      series.forEach(v=>engine.push(v));
+      render();
+    }
+    setFeed(`Polling price every ${Math.round(poll/1000)}s`);
+    // poll loop fetches latest price and pushes
+    async function pollOnce(){
+      const p = await fetchForexPrice(activePair, key);
+      if(p != null){ engine.push(p); render(); }
+    }
+    await pollOnce();
+    timer = setInterval(pollOnce, poll);
+  }
+  ui.start.disabled = true; ui.stop.disabled = false;
+}
+
+function stopFeed(){
+  if(timer){ clearInterval(timer); timer = null; }
+  stopWS();
+  setFeed("idle");
+  ui.start.disabled = false; ui.stop.disabled = true;
+}
+
+/* CSV export */
+ui.csv.addEventListener('click', ()=>{
+  const rows = engine.futureRows(12);
+  let csv = "Pair,Time,Signal,Consistency\n";
+  rows.forEach(r => { csv += `${ui.pair.value},${r.time},${r.signal},${r.acc}\n`; });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([csv], {type:'text/csv'}));
+  a.download = 'future_signals.csv'; a.click();
+});
+
+/* UI wiring */
+ui.start.addEventListener('click', startFeed);
+ui.stop.addEventListener('click', stopFeed);
+ui.pair.addEventListener('change', ()=>{ if(ui.start.disabled) startFeed(); });
+
+// initial values
+ui.tdKey.value = USER_TWELVEDATA_KEY;
+render();
+setFeed("idle");
+
+</script>
+</body>
+</html>
